@@ -1,0 +1,34 @@
+# hermes-upgrade configuration. Every key is optional; the values shown are the defaults.
+# Location: $HERMES_UPGRADE_CONFIG, else ~/.config/hermes-upgrade/config.toml
+# Unknown sections or keys make the tool exit 3, naming the key.
+# `~` expands to your home directory. Env HERMES_HOME and HERMES_AGENT_ROOT override
+# paths.hermes_home and paths.checkout.
+
+[paths]
+# hermes_home = "~/.hermes"                          # Hermes home; state files live here
+# checkout    = "~/.hermes/hermes-agent"             # git checkout (default: <hermes_home>/hermes-agent)
+# log         = "~/.hermes/logs/hermes-upgrade.log"  # default: <hermes_home>/logs/hermes-upgrade.log
+
+[patches]
+# Local source changes kept across upgrades. Feature is OFF when the dir or the live patch is absent.
+# dir   = "~/.hermes/local-patches"   # default: <hermes_home>/local-patches
+# live  = "local.patch"               # patch for the installed version; ports are <live>.<tag>
+# files = "~/.hermes/local-patches/files"  # untracked files copied into the checkout (default: <dir>/files)
+
+[gateway]
+# unit           = "hermes-gateway.service"  # systemd --user unit; profiles: hermes-gateway-<profile>.service
+# health_url     = ""                        # optional URL that must return 200, e.g. http://127.0.0.1:8642/health
+# start_timeout  = 240                       # seconds for `systemctl start`
+# health_timeout = 180                       # seconds to wait for a healthy gateway after the start
+
+[checks]
+# min_free_gib  = 5                                  # free space required under hermes_home
+# smoke_imports = ["gateway.run", "hermes_cli.main"] # imported by the install's Python after the update
+# smoke_command = ""                                 # optional shell command; non-zero = failure
+
+[hooks]
+# Shell commands run with `sh -c`. All see HERMES_HOME and HERMES_AGENT_ROOT.
+# notify           = ""  # message on stdin and in $HERMES_UPGRADE_MESSAGE; failures are logged, never fatal
+# post_update      = ""  # after patches and skills check, before the gateway starts; non-zero = rollback
+# post_success     = ""  # after a successful upgrade; failures are logged, never fatal
+# maintenance_flag = ""  # file created for the duration so an external watchdog stands down

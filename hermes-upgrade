@@ -1,0 +1,1431 @@
+#!/usr/bin/env python3
+"""Safe, repeatable upgrades for a Hermes Agent git install: local patches, skills, rollback.
+
+    hermes-upgrade              upgrade to the newest stable release, safely
+    hermes-upgrade --check      report current/newest/patches-apply; prepares the ported patch
+    hermes-upgrade --dry-run    --check plus the steps an upgrade would take; changes nothing live
+    hermes-upgrade --to TAG     target a specific tag (only with --check/--dry-run)
+    hermes-upgrade --force      upgrade even if local patches or health checks fail (degraded)
+    hermes-upgrade --rollback   return to the version recorded by the last upgrade
+    hermes-upgrade --status     print the last state and result
+    hermes-upgrade --version
+
+--check and --dry-run change nothing live, but may write the ported patch <live>.<tag> into patches.dir.
+
+Exit: 0 done/up to date, 1 failed+rolled back, 2 updated but degraded (--force),
+3 refused (preflight or config), 10 (--check) update available, 11 (--check) patches conflict.
+
+Flow: check (scratch worktree) -> snapshot -> stop gateway -> revert patches -> `hermes update`
+-> reapply patches -> skills check -> post_update hook -> start gateway -> health + post-checks.
+Any failure after the gateway stops rolls back to the snapshot.
+
+Why it detaches: if Hermes itself runs this command, it runs inside the gateway's cgroup and the
+upgrade stops the gateway. The work therefore runs in its own transient systemd --user unit and the
+caller only tails the log. Use --no-detach to run in the foreground instead.
+
+Never: `git stash` in the checkout (stash refs are shared with worktrees); printing ~/.hermes/.env.
+Docs: https://github.com/treebird331/hermes-upgrade
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Mapping
+
+__version__ = "0.9.0"
+
+STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+DIFF_HEADER = re.compile(r"^diff --git a/(\S+) b/\S+", re.M)
+MODULE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
+
+# result -> exit code; the only place codes are defined
+EXIT = {"ok": 0, "uptodate": 0, "rolled_back": 1, "degraded": 2, "refused": 3,
+        "available": 10, "conflict": 11}
+
+
+class Refuse(Exception):
+    """Preflight failure: nothing was changed."""
+
+
+class Interrupted(Exception):
+    """SIGTERM/SIGINT inside a flow: takes the normal except-Exception -> rollback path."""
+
+
+class Fail(Exception):
+    """Failure after the system was touched: roll back."""
+
+
+class ConfigError(Exception):
+    """Bad config file or key: exit 3."""
+
+
+# ----------------------------------------------------------------------- config
+
+# section -> key -> accepted types. Unknown sections/keys are errors so typos never go silent.
+SCHEMA: dict[str, dict[str, tuple[type, ...]]] = {
+    "paths": {"hermes_home": (str,), "checkout": (str,), "log": (str,)},
+    "patches": {"dir": (str,), "live": (str,), "files": (str,)},
+    "gateway": {"unit": (str,), "health_url": (str,), "start_timeout": (int,),
+                "health_timeout": (int,)},
+    "checks": {"min_free_gib": (int, float), "smoke_imports": (list,), "smoke_command": (str,)},
+    "hooks": {"notify": (str,), "post_update": (str,), "post_success": (str,),
+              "maintenance_flag": (str,)},
+}
+
+
+def default_config_path(env: Mapping[str, str], home: Path) -> tuple[Path, bool]:
+    """-> (path, explicit). An explicit path that does not exist is an error."""
+    if env.get("HERMES_UPGRADE_CONFIG"):
+        return expand(env["HERMES_UPGRADE_CONFIG"], home), True
+    return home / ".config" / "hermes-upgrade" / "config.toml", False
+
+
+def expand(value: str, home: Path) -> Path:
+    """Own `~` expansion (not os.path.expanduser) so tests can pass a fake home."""
+    if value == "~":
+        return home
+    if value.startswith("~/"):
+        return home / value[2:]
+    return Path(value)
+
+
+@dataclass
+class Config:
+    hermes_home: Path
+    checkout: Path
+    log: Path
+    patches_dir: Path
+    patches_live: str = "local.patch"
+    patches_files: Path = field(default_factory=Path)
+    gateway_unit: str = "hermes-gateway.service"
+    health_url: str = ""
+    start_timeout: int = 240
+    health_timeout: int = 180
+    min_free_gib: float = 5
+    smoke_imports: list[str] = field(default_factory=lambda: ["gateway.run", "hermes_cli.main"])
+    smoke_command: str = ""
+    hook_notify: str = ""
+    hook_post_update: str = ""
+    hook_post_success: str = ""
+    maintenance_flag: Path | None = None
+    alert_file: Path = field(default_factory=Path)
+    config_path: Path | None = None  # resolved absolute path of the file actually read
+
+    # Derived state files all live in hermes_home so one HERMES_HOME = one isolated install.
+    @property
+    def state_file(self) -> Path: return self.hermes_home / "upgrade-state.json"
+    @property
+    def result_file(self) -> Path: return self.hermes_home / "upgrade-result.json"
+    @property
+    def lock_file(self) -> Path: return self.hermes_home / ".hermes-upgrade.lock"
+    @property
+    def in_progress(self) -> Path: return self.hermes_home / ".upgrade-in-progress"
+    @property
+    def update_in_progress(self) -> Path: return self.hermes_home / ".hermes-update-in-progress"
+    @property
+    def maint_ours(self) -> Path: return self.hermes_home / ".hermes-upgrade.maintenance-ours"
+    @property
+    def backups(self) -> Path: return self.hermes_home / "backups"
+    @property
+    def installs(self) -> Path: return self.hermes_home / "installs"
+    @property
+    def skills(self) -> Path: return self.hermes_home / "skills"
+    @property
+    def gateway_state(self) -> Path: return self.hermes_home / "gateway_state.json"
+    @property
+    def live_patch(self) -> Path: return self.patches_dir / self.patches_live
+    @property
+    def patches_enabled(self) -> bool: return self.patches_dir.is_dir() and self.live_patch.is_file()
+    @property
+    def launcher(self) -> Path: return self.checkout / ".hermes" / "bin" / "hermes"
+
+
+def load_config(path: Path | None = None, env: Mapping[str, str] | None = None,
+                home: Path | None = None) -> Config:
+    env = os.environ if env is None else env
+    home = home or Path.home()
+    data: dict = {}
+    if path is None:
+        path, explicit = default_config_path(env, home)
+    else:
+        explicit = True
+    if path.exists():
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"cannot read {path}: {exc}")
+    elif explicit:
+        raise ConfigError(f"config file not found: {path}")
+
+    for sec, body in data.items():
+        if sec not in SCHEMA:
+            raise ConfigError(f"unknown config section '{sec}' in {path}")
+        if not isinstance(body, dict):
+            raise ConfigError(f"config '{sec}' must be a table")
+        for key, val in body.items():
+            if key not in SCHEMA[sec]:
+                raise ConfigError(f"unknown config key '{sec}.{key}' in {path}")
+            if isinstance(val, bool) or not isinstance(val, SCHEMA[sec][key]):
+                want = "/".join(t.__name__ for t in SCHEMA[sec][key])
+                raise ConfigError(f"config key '{sec}.{key}' must be {want}")
+
+    def get(sec: str, key: str, default):
+        return data.get(sec, {}).get(key, default)
+
+    hh = expand(env.get("HERMES_HOME") or get("paths", "hermes_home", "~/.hermes"), home)
+    checkout_raw = env.get("HERMES_AGENT_ROOT") or get("paths", "checkout", "")
+    checkout = expand(checkout_raw, home) if checkout_raw else hh / "hermes-agent"
+    log_path = expand(get("paths", "log", ""), home) if get("paths", "log", "") \
+        else hh / "logs" / "hermes-upgrade.log"
+    pdir = expand(get("patches", "dir", ""), home) if get("patches", "dir", "") \
+        else hh / "local-patches"
+    pfiles = expand(get("patches", "files", ""), home) if get("patches", "files", "") \
+        else pdir / "files"
+    live = get("patches", "live", "local.patch")
+    if "/" in live or not live:
+        raise ConfigError("config key 'patches.live' must be a plain file name")
+    imports = get("checks", "smoke_imports", ["gateway.run", "hermes_cli.main"])
+    for m in imports:
+        if not isinstance(m, str) or not MODULE_NAME.match(m):
+            raise ConfigError(f"config key 'checks.smoke_imports' has an invalid module name: {m!r}")
+    flag = get("hooks", "maintenance_flag", "")
+    state_home = Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else home / ".local" / "state"
+    return Config(
+        hermes_home=hh, checkout=checkout, log=log_path, patches_dir=pdir, patches_live=live,
+        patches_files=pfiles, gateway_unit=get("gateway", "unit", "hermes-gateway.service"),
+        health_url=get("gateway", "health_url", ""),
+        start_timeout=get("gateway", "start_timeout", 240),
+        health_timeout=get("gateway", "health_timeout", 180),
+        min_free_gib=get("checks", "min_free_gib", 5), smoke_imports=list(imports),
+        smoke_command=get("checks", "smoke_command", ""),
+        hook_notify=get("hooks", "notify", ""), hook_post_update=get("hooks", "post_update", ""),
+        hook_post_success=get("hooks", "post_success", ""),
+        maintenance_flag=expand(flag, home) if flag else None,
+        alert_file=state_home / "hermes-upgrade" / "last-alert",
+        config_path=path.resolve() if path.exists() else None)
+
+
+# ---------------------------------------------------------------- pure helpers
+
+def newest_stable_tag(tags_out: str) -> str | None:
+    """Max semver among vX.Y.Z tags. Major >= 1000 is a date tag (v2026.9.24), not a release.
+    creatordate would also work today but a re-tagged old release would win it."""
+    best: tuple[tuple[int, int, int], str] | None = None
+    for line in tags_out.splitlines():
+        tag = line.strip()
+        m = STABLE_TAG.match(tag)
+        if not m:
+            continue
+        ver = tuple(int(x) for x in m.groups())
+        if ver[0] >= 1000:
+            continue
+        if best is None or ver > best[0]:
+            best = (ver, tag)
+    return best[1] if best else None
+
+
+def unsafe_path(rel: str) -> bool:
+    """Absolute, empty or `..` paths must never reach git checkout/rm or file copies."""
+    return not rel or rel.startswith("/") or ".." in Path(rel).parts
+
+
+def inside(root: Path, rel: str) -> bool:
+    """True if rel stays under root once symlinks are resolved."""
+    if unsafe_path(rel):
+        return False
+    try:
+        (root / rel).resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def require_inside(root: Path, rels: Iterable[str]) -> None:
+    for rel in rels:
+        if not inside(root, rel):
+            raise Refuse(f"path {rel!r} would escape the checkout {root}")
+
+
+def patch_files(patch_text: str) -> list[str]:
+    seen: list[str] = []
+    for m in DIFF_HEADER.finditer(patch_text):
+        name = m.group(1)
+        if unsafe_path(name):
+            raise Refuse(f"patch names an unsafe path: {name!r}")
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def normalized_patch(text: str) -> list[str]:
+    """Patch lines without `index` lines (blob ids differ between machines and re-diffs)."""
+    return [l for l in text.splitlines() if not l.startswith("index ")]
+
+
+def baseline_connected(gs: dict | None, unit_active: bool, enter_ts: float | None) -> set[str]:
+    """Platforms to demand after the upgrade. Counts only if the unit is active, the gateway says
+    running, and its state file was written since the unit started (else it is stale)."""
+    if not unit_active or not isinstance(gs, dict) or gs.get("gateway_state") != "running":
+        return set()
+    try:
+        updated = datetime.fromisoformat(str(gs.get("updated_at"))).timestamp()
+    except ValueError:
+        return set()
+    if enter_ts is None or updated < enter_ts:
+        return set()
+    return connected_platforms(gs)
+
+
+def exit_code_for(result: str) -> int:
+    return EXIT[result]
+
+
+def tracked_changes_ok(changed: list[str], patch_set: set[str]) -> list[str]:
+    """Returns the tracked modifications that are NOT part of the patch set (empty = ok)."""
+    return sorted(p for p in changed if p not in patch_set)
+
+
+def porcelain_paths(porcelain: str) -> list[str]:
+    out = []
+    for line in porcelain.splitlines():
+        if len(line) > 3:
+            path = line[3:]
+            out.append(path.split(" -> ")[-1].strip('"'))
+    return out
+
+
+def deleted_user_skill_paths(deleted: list[str], manifest_names: set[str]) -> list[str]:
+    """A deleted path is bundled-owned if any directory component names a manifest entry
+    (manifest keys are skill leaf names). Everything else is a user skill that must be restored."""
+    out = []
+    for p in deleted:
+        dirs = Path(p).parts[:-1]
+        if not any(d in manifest_names for d in dirs):
+            out.append(p)
+    return out
+
+
+def read_state(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(updates: dict, path: Path) -> dict:
+    st = read_state(path)
+    st.update(updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(st, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return st
+
+
+def smoke_verdict(rc: int, stderr: str, repo: Path) -> str:
+    """ok | inconclusive | fail. A missing THIRD-PARTY module (old env vs new release deps) is
+    inconclusive; a missing first-party module is a real failure."""
+    if rc == 0:
+        return "ok"
+    m = re.search(r"No module named '([\w\.]+)'", stderr)
+    if "ModuleNotFoundError" in stderr and m:
+        top = m.group(1).split(".")[0]
+        if not ((repo / top).is_dir() or (repo / f"{top}.py").is_file()):
+            return "inconclusive"
+    return "fail"
+
+
+def connected_platforms(gs: dict | None) -> set[str]:
+    """Platform names whose state is 'connected' in a gateway_state.json document."""
+    if not isinstance(gs, dict):
+        return set()
+    plats = gs.get("platforms")
+    out: set[str] = set()
+    if isinstance(plats, dict):
+        for name, info in plats.items():
+            state = info.get("state") if isinstance(info, dict) else info
+            if state == "connected":
+                out.add(str(name))
+    return out
+
+
+def evaluate_health(gs: dict | None, expected_sha: str | None,
+                    prev_connected: Iterable[str]) -> list[str]:
+    """Problems found in a gateway_state.json document (empty list = healthy).
+    code_sha is only compared when the field exists, so older Hermes versions still pass."""
+    if not isinstance(gs, dict) or not gs:
+        return ["gateway_state.json missing or unreadable"]
+    problems = []
+    if gs.get("gateway_state") != "running":
+        problems.append(f"gateway_state is {gs.get('gateway_state')!r}, not 'running'")
+    sha = gs.get("code_sha")
+    if sha and expected_sha and not (expected_sha.startswith(str(sha)) or str(sha).startswith(expected_sha)):
+        problems.append(f"gateway runs code {str(sha)[:12]}, expected {expected_sha[:12]}")
+    now = connected_platforms(gs)
+    for name in sorted(set(prev_connected) - now):
+        problems.append(f"platform '{name}' was connected before the upgrade and is not now")
+    return problems
+
+
+# ---------------------------------------------------------------------- plumbing
+
+_log_path: Path | None = None
+
+
+def init_logging(path: Path | None) -> None:
+    global _log_path
+    _log_path = path
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {msg}"
+    if _log_path:
+        try:
+            _log_path.parent.mkdir(parents=True, exist_ok=True)
+            with _log_path.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+    try:
+        print(line, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
+
+
+def run(cmd: list[str], cwd: Path | str | None = None, timeout: int = 120, env: dict | None = None,
+        to_log: bool = False, input: str | None = None) -> subprocess.CompletedProcess:
+    """Never raises on non-zero; a timeout becomes rc 124, a missing binary rc 127."""
+    e = dict(os.environ)
+    e.pop("PYTHONPATH", None)  # a leaked path would make smoke imports test the wrong tree
+    e.pop("PYTHONHOME", None)
+    if env:
+        e.update(env)
+    try:
+        if to_log and _log_path:
+            _log_path.parent.mkdir(parents=True, exist_ok=True)
+            with _log_path.open("a", encoding="utf-8") as f:
+                p = subprocess.run(cmd, cwd=cwd, env=e, timeout=timeout, stdout=f,
+                                   stderr=subprocess.STDOUT, text=True, input=input)
+            return subprocess.CompletedProcess(cmd, p.returncode, "", "")
+        return subprocess.run(cmd, cwd=cwd, env=e, timeout=timeout, capture_output=True, text=True,
+                              input=input)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timeout after {timeout}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def git(cfg: Config, *args: str, cwd: Path | str | None = None, timeout: int = 120):
+    return run(["git", *args], cwd=cwd or cfg.checkout, timeout=timeout)
+
+
+# systemctl is isolated here so tests can replace it; nothing else calls it.
+def sysctl(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    return run(["systemctl", "--user", *args], timeout=timeout)
+
+
+def hook(cfg: Config, name: str, cmd: str, extra_env: dict | None = None, input: str | None = None,
+         timeout: int = 900) -> int:
+    """Runs a user hook through `sh -c`. Hooks see HERMES_HOME and HERMES_AGENT_ROOT."""
+    env = {"HERMES_HOME": str(cfg.hermes_home), "HERMES_AGENT_ROOT": str(cfg.checkout)}
+    env.update(extra_env or {})
+    p = run(["sh", "-c", cmd], env=env, timeout=timeout, to_log=True, input=input)
+    if p.returncode != 0:
+        log(f"hook {name} exited {p.returncode}")
+    return p.returncode
+
+
+def notify(cfg: Config, text: str) -> None:
+    log(f"alert: {text}")
+    if cfg.hook_notify:
+        hook(cfg, "notify", cfg.hook_notify, {"HERMES_UPGRADE_MESSAGE": text}, input=text, timeout=120)
+    # failure is only logged: the log is the record
+
+
+def gateway_active(cfg: Config) -> bool:
+    return sysctl("is-active", cfg.gateway_unit).stdout.strip() == "active"
+
+
+def read_gateway_state(cfg: Config) -> tuple[dict | None, float | None]:
+    try:
+        st = cfg.gateway_state.stat()
+        return json.loads(cfg.gateway_state.read_text(encoding="utf-8")), st.st_mtime
+    except (OSError, ValueError):
+        return None, None
+
+
+def wait_health(cfg: Config, expected_sha: str | None, prev_connected: Iterable[str],
+                timeout: float | None = None, since: float | None = None,
+                interval: float = 3.0) -> tuple[bool, list[str]]:
+    """Polls until healthy or timeout. `since`: gateway_state.json must be newer than this epoch
+    time, so a file left over from before the restart cannot pass."""
+    prev = set(prev_connected)
+    end = time.time() + (cfg.health_timeout if timeout is None else timeout)
+    problems: list[str] = ["not checked"]
+    while True:
+        problems = []
+        if not gateway_active(cfg):
+            problems.append(f"unit {cfg.gateway_unit} is not active")
+        gs, mtime = read_gateway_state(cfg)
+        problems += evaluate_health(gs, expected_sha, prev)
+        if since is not None and mtime is not None and mtime < since:
+            problems.append("gateway_state.json predates the restart")
+        if not problems and cfg.health_url:
+            try:
+                with urllib.request.urlopen(cfg.health_url, timeout=3) as r:
+                    if r.status != 200:
+                        problems.append(f"health_url returned {r.status}")
+            except Exception as exc:
+                problems.append(f"health_url unreachable: {exc}")
+        if not problems:
+            return True, []
+        if time.time() >= end:
+            return False, problems
+        time.sleep(interval)
+
+
+def describe(cfg: Config, cwd: Path | str | None = None) -> str:
+    p = git(cfg, "describe", "--tags", "--exact-match", "HEAD", cwd=cwd)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    return git(cfg, "rev-parse", "--short", "HEAD", cwd=cwd).stdout.strip()
+
+
+def head_sha(cfg: Config, cwd: Path | str | None = None) -> str:
+    return git(cfg, "rev-parse", "HEAD", cwd=cwd).stdout.strip()
+
+
+def _mine(cfg: Config, facts: Path) -> bool:
+    try:
+        return (facts.parent / "inputs" / ".project-root").read_text().strip() == str(cfg.checkout)
+    except OSError:
+        return False
+
+
+def active_enter_ts(cfg: Config) -> float | None:
+    """Epoch seconds the gateway unit last became active (None if unknown)."""
+    p = sysctl("show", "-p", "ActiveEnterTimestamp", "--value", "--timestamp=unix", cfg.gateway_unit)
+    out = p.stdout.strip()
+    try:
+        return float(out.lstrip("@")) if out else None
+    except ValueError:
+        return None
+
+
+def active_env_python(cfg: Config) -> Path | None:
+    """Env python named by installs/*/facts.json (re-read each call: `hermes update` can change
+    it). With several installs, the one whose inputs/.project-root names the checkout wins.
+    Falls back to <checkout>/venv/bin/python."""
+    facts_files = sorted(cfg.installs.glob("*/facts.json"))
+    for facts in sorted(facts_files, key=lambda f: not _mine(cfg, f)):
+        try:
+            env = json.loads(facts.read_text())["packages"]["venv"]["environment"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        py = Path(env) / "bin" / "python"
+        if py.exists():
+            return py
+    fallback = cfg.checkout / "venv" / "bin" / "python"
+    return fallback if fallback.exists() else None
+
+
+def install_dir(cfg: Config) -> Path | None:
+    """The installs/<key> holding facts.json; None if there is none. With several, the one whose
+    inputs/.project-root names the checkout."""
+    cands = [f.parent for f in sorted(cfg.installs.glob("*/facts.json"))]
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    for c in cands:
+        if _mine(cfg, c / "facts.json"):
+            return c
+    raise Refuse(f"several installs under {cfg.installs}, none names {cfg.checkout}")
+
+
+def run_smoke(cfg: Config, root: Path) -> tuple[str, str]:
+    """Import checks.smoke_imports with the install's Python; cwd=root so root is sys.path[0]."""
+    py = active_env_python(cfg)
+    if not py or not cfg.smoke_imports:
+        return "skipped", ""
+    p = run([str(py), "-c", "import " + ", ".join(cfg.smoke_imports)], cwd=root, timeout=180,
+            env={"PYTHONDONTWRITEBYTECODE": "1"})
+    verdict = smoke_verdict(p.returncode, p.stderr, root)
+    return verdict, (p.stderr.strip()[-600:] if verdict != "ok" else "")
+
+
+# ------------------------------------------------------------------ local patches
+
+def patch_files_rel(cfg: Config) -> list[str]:
+    """Relative paths of the untracked files under patches.files."""
+    base = cfg.patches_files
+    if not base.is_dir():
+        return []
+    return sorted(str(p.relative_to(base)) for p in base.rglob("*") if p.is_file())
+
+
+def copy_files(cfg: Config, root: Path) -> None:
+    require_inside(root, patch_files_rel(cfg))
+    for rel in patch_files_rel(cfg):
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cfg.patches_files / rel, dst)
+
+
+def revert_patches(cfg: Config, root: Path | None = None, extra: Iterable[str] = ()) -> bool:
+    """Back to pure upstream for every file the live patch or patches.files touches.
+    Tracked paths: `git checkout HEAD --` (HEAD, not the index: `git apply --3way` stages).
+    Paths absent from HEAD (added by the patch, copied from files/): deleted."""
+    root = root or cfg.checkout
+    paths = set(extra) | set(patch_files_rel(cfg))
+    if cfg.live_patch.is_file():
+        paths |= set(patch_files(cfg.live_patch.read_text(encoding="utf-8")))
+    if not paths:
+        return True
+    require_inside(root, paths)
+    ok = True
+    git(cfg, "reset", "-q", "--", *sorted(paths), cwd=root)  # clears unmerged entries too
+    tracked = []
+    for f in sorted(paths):
+        if git(cfg, "cat-file", "-e", f"HEAD:{f}", cwd=root).returncode == 0:
+            tracked.append(f)
+        else:
+            (root / f).unlink(missing_ok=True)
+            parent = (root / f).parent
+            while parent != root:
+                try:
+                    parent.rmdir()  # only succeeds while empty
+                except OSError:
+                    break
+                parent = parent.parent
+    if tracked:
+        ok = git(cfg, "checkout", "HEAD", "--", *tracked, cwd=root).returncode == 0
+    return ok
+
+
+def apply_patch(cfg: Config, patch: Path, root: Path | None = None,
+                unstage: bool = True) -> tuple[bool, list[str], str]:
+    """`git apply --3way` then copy patches.files. -> (ok, unmerged files, stderr tail).
+    unstage: undo the index changes --3way makes, so `git status` shows plain modifications."""
+    root = root or cfg.checkout
+    ap = git(cfg, "apply", "--3way", str(patch), cwd=root)
+    unmerged = git(cfg, "diff", "--name-only", "--diff-filter=U", cwd=root).stdout.split()
+    if ap.returncode != 0 or unmerged:
+        return False, unmerged, ap.stderr.strip()[-600:]
+    copy_files(cfg, root)
+    if unstage:
+        git(cfg, "reset", "-q", cwd=root)
+    return True, [], ""
+
+
+def pick_patch(cfg: Config, target: str) -> Path:
+    ported = cfg.live_patch.with_name(f"{cfg.patches_live}.{target}")
+    return ported if ported.exists() else cfg.live_patch
+
+
+# ------------------------------------------------------------------------ check
+
+def fetch_tags(cfg: Config) -> subprocess.CompletedProcess:
+    return git(cfg, "fetch", "--tags", "--quiet", "origin", timeout=120)
+
+
+def resolve_target(cfg: Config, to: str | None) -> tuple[str, str]:
+    """-> (current, target); fetches tags first."""
+    if not (cfg.checkout / ".git").exists():
+        raise Refuse(f"{cfg.checkout} is not a git checkout (set paths.checkout or HERMES_AGENT_ROOT)")
+    f = fetch_tags(cfg)
+    if f.returncode != 0:
+        raise Refuse(f"git fetch failed: {f.stderr.strip()[:300]}")
+    current = describe(cfg)
+    if to:
+        if git(cfg, "rev-parse", "--verify", "--quiet", f"refs/tags/{to}^{{commit}}").returncode != 0:
+            raise Refuse(f"unknown release tag {to}")
+        return current, to
+    refs = git(cfg, "for-each-ref", "--format=%(refname:short)", "refs/tags")
+    tag = newest_stable_tag(refs.stdout)
+    if not tag:
+        raise Refuse("no stable release tag found")
+    return current, tag
+
+
+def is_up_to_date(cfg: Config, target: str) -> bool:
+    if head_sha(cfg) == git(cfg, "rev-parse", f"{target}^{{commit}}").stdout.strip():
+        return True
+    return git(cfg, "merge-base", "--is-ancestor", f"{target}^{{commit}}", "HEAD").returncode == 0
+
+
+def check(cfg: Config, to: str | None) -> dict:
+    """Read-only for the live tree. Result keys: status (uptodate|available|conflict), current,
+    target, patch, files, conflicts, smoke, note."""
+    current, target = resolve_target(cfg, to)
+    out = {"current": current, "target": target, "patch": None, "files": [], "conflicts": [],
+           "smoke": None, "note": ""}
+    if is_up_to_date(cfg, target):
+        out["status"] = "uptodate"
+        return out
+    if not cfg.patches_enabled:
+        out["status"] = "available"
+        return out
+    patch = pick_patch(cfg, target)
+    out["patch"] = str(patch)
+    files = patch_files(patch.read_text(encoding="utf-8"))
+    require_inside(cfg.checkout, files + patch_files_rel(cfg))
+    out["files"] = files
+    tmp = Path(tempfile.mkdtemp(prefix="hermes-upgrade-wt-"))
+    wt = tmp / "wt"
+    try:
+        p = git(cfg, "worktree", "add", "--detach", str(wt), target)
+        if p.returncode != 0:
+            raise Refuse(f"worktree add failed: {p.stderr.strip()[:300]}")
+        ok, unmerged, note = apply_patch(cfg, patch, wt, unstage=False)
+        if not ok:
+            out["status"] = "conflict"
+            out["conflicts"] = unmerged or files
+            out["note"] = note
+            return out
+        ported = cfg.live_patch.with_name(f"{cfg.patches_live}.{target}")
+        regenerated = git(cfg, "diff", "HEAD", "--", *files, cwd=wt).stdout
+        smoke, note = run_smoke(cfg, wt)
+        out["smoke"], out["note"] = smoke, note
+        if smoke == "fail":
+            out["status"] = "conflict"
+            out["conflicts"] = ["(import smoke failed)"]
+            return out
+        if not ported.exists() and regenerated.strip():
+            ported.write_text(regenerated, encoding="utf-8")
+            out["note"] = (out["note"] + f" wrote {ported}").strip()
+        out["status"] = "available"
+        return out
+    finally:
+        git(cfg, "worktree", "remove", "--force", str(wt))
+        git(cfg, "worktree", "prune")
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def report_check(cfg: Config, r: dict) -> int:
+    log(f"current={r['current']} target={r['target']} status={r['status']}")
+    if r["status"] == "uptodate":
+        log("up to date")
+        return 0
+    if r["patch"]:
+        log(f"patch={r['patch']} ({len(r['files'])} files)")
+    else:
+        log("no local patches configured")
+    if r["status"] == "conflict":
+        log(f"patches CONFLICT in: {', '.join(r['conflicts']) or 'unknown'}")
+        if r["note"]:
+            log(f"detail: {r['note']}")
+        log(f"port: see docs/local-patches.md; write {cfg.live_patch}.<tag> for the new release")
+        return 11
+    if r["patch"]:
+        log(f"patch applies cleanly; import smoke: {r['smoke']}")
+    if r["note"]:
+        log(r["note"])
+    return 10
+
+
+def notify_new(cfg: Config, r: dict, code: int) -> None:
+    """Alert once per (target, result) pair so a weekly timer stays quiet."""
+    if code not in (10, 11):
+        return
+    pair = f"{r['target']} {code}"
+    try:
+        if cfg.alert_file.read_text().strip() == pair:
+            return
+    except OSError:
+        pass
+    if code == 10:
+        notify(cfg, f"Hermes {r['target']} is available (running {r['current']}). "
+                    f"Local patches apply cleanly. Upgrade with: hermes-upgrade")
+    else:
+        notify(cfg, f"Hermes {r['target']} is available (running {r['current']}) but local patches "
+                    f"conflict in {', '.join(r['conflicts'])}. Nothing changed. Port the patch "
+                    f"(docs/local-patches.md).")
+    cfg.alert_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg.alert_file.write_text(pair + "\n")
+
+
+# ------------------------------------------------------- maintenance flag, lock
+
+def acquire_lock(cfg: Config):
+    cfg.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    f = cfg.lock_file.open("w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Refuse("another upgrade is running")
+    return f  # caller keeps the reference: closing releases the lock
+
+
+def maintenance_on(cfg: Config) -> bool:
+    """-> True if we created the flag (and so must remove it)."""
+    if not cfg.maintenance_flag or cfg.maintenance_flag.exists():
+        return False
+    cfg.maintenance_flag.parent.mkdir(parents=True, exist_ok=True)
+    cfg.maintenance_flag.touch()
+    cfg.maint_ours.touch()
+    return True
+
+
+def maintenance_off(cfg: Config, made: bool) -> None:
+    if made and cfg.maintenance_flag:
+        cfg.maintenance_flag.unlink(missing_ok=True)
+        cfg.maint_ours.unlink(missing_ok=True)
+
+
+def cleanup_after_unit(cfg: Config, launch: str) -> None:
+    """ExecStopPost of the transient unit; runs even after SIGKILL. A stale maintenance flag would
+    silence an external watchdog for good and a stale in-progress marker blocks other tooling."""
+    cfg.in_progress.unlink(missing_ok=True)
+    if cfg.maint_ours.exists():
+        if cfg.maintenance_flag:
+            cfg.maintenance_flag.unlink(missing_ok=True)
+        cfg.maint_ours.unlink(missing_ok=True)
+    res = read_state(cfg.result_file)
+    if res.get("launch") != launch:
+        notify(cfg, f"hermes-upgrade unit ended without a result: check "
+                    f"`systemctl --user is-active {cfg.gateway_unit}` and {cfg.log}")
+
+
+def install_signal_handlers() -> None:
+    def h(signum, frame):
+        raise Interrupted(f"signal {signum}")
+    signal.signal(signal.SIGTERM, h)
+    signal.signal(signal.SIGINT, h)
+
+
+def ignore_signals() -> None:
+    """Once a rollback runs, a second signal must not interrupt it."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+# --------------------------------------------------------------------- rollback
+
+def gateway_env(cfg: Config) -> dict[str, str]:
+    """PATH of the gateway unit (node/npm builds in `hermes update` need it) and its HERMES_HOME,
+    which is only compared with our config, never passed on. Never HERMES_SUPERVISED_CHILD or DISPLAY."""
+    out: dict[str, str] = {}
+    p = sysctl("show", "-p", "Environment", cfg.gateway_unit)
+    line = p.stdout.strip()
+    if line.startswith("Environment="):
+        try:
+            for tok in shlex.split(line[len("Environment="):]):
+                k, _, v = tok.partition("=")
+                if k in ("PATH", "HERMES_HOME") and v:
+                    out[k] = v
+        except ValueError:
+            pass
+    if "PATH" not in out:
+        out["PATH"] = f"{Path.home()}/.local/bin:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return out
+
+
+def rollback(cfg: Config, reason: str, state: dict) -> bool:
+    """Best-effort restore of the snapshot; always tries to leave the gateway running. True if the
+    patches re-applied cleanly and the gateway came back healthy.
+    Restores config.yaml from the snapshot (edits made during the upgrade window are lost).
+    Does NOT roll back skills (`skills_head` in the state file is the commit to return to by hand)."""
+    ignore_signals()
+    log(f"ROLLBACK: {reason}")
+    write_state({"phase": "rollback"}, cfg.state_file)
+    snap = Path(state.get("snapshot_dir", ""))
+    old_sha, old_ver, target = state.get("old_sha"), state.get("old_version"), state.get("target")
+    prev = state.get("connected_platforms", [])
+    ok = True
+
+    def step(name, fn):
+        nonlocal ok
+        try:
+            if fn() is False:
+                ok = False
+                log(f"rollback step failed: {name}")
+        except Exception as exc:  # keep going: a half rollback beats none
+            ok = False
+            log(f"rollback step raised: {name}: {exc}")
+
+    def stop_gw():
+        for _ in range(2):
+            sysctl("stop", cfg.gateway_unit, timeout=300)
+            if not gateway_active(cfg):
+                return True
+        log("LOUD: gateway still active after two stops; continuing the rollback anyway")
+        return False
+
+    def revert():
+        extra: list[str] = []
+        if (snap / "local.patch").exists():
+            extra = patch_files((snap / "local.patch").read_text(encoding="utf-8"))
+        return revert_patches(cfg, extra=extra)
+
+    def checkout_old():
+        if not old_sha:
+            return False
+        return git(cfg, "checkout", "-f", "--detach", old_sha, timeout=300).returncode == 0
+
+    def restore_files():
+        if not snap.is_dir():
+            return False
+        key = state.get("install_key")
+        if key and (snap / "facts.json").exists():
+            shutil.copy2(snap / "facts.json", cfg.installs / key / "facts.json")
+        if (snap / "bin").is_dir():
+            (cfg.checkout / ".hermes" / "bin").mkdir(parents=True, exist_ok=True)
+            for f in (snap / "bin").iterdir():
+                dst = cfg.checkout / ".hermes" / "bin" / f.name
+                shutil.copy2(f, dst)
+                dst.chmod(0o755)
+        if (snap / "config.yaml").exists():
+            shutil.copy2(snap / "config.yaml", cfg.hermes_home / "config.yaml")
+        if (snap / "local.patch").exists():
+            shutil.copy2(snap / "local.patch", cfg.live_patch)
+        return True
+
+    def reapply():
+        if not cfg.patches_enabled:
+            return True
+        ok_, _, note = apply_patch(cfg, cfg.live_patch)
+        if not ok_:
+            log(f"patch did not re-apply on {old_ver}: {note}")
+            revert_patches(cfg)
+        return ok_
+
+    step("stop gateway", stop_gw)
+    step("revert patches", revert)
+    step("checkout old sha", checkout_old)
+    step("restore snapshot files", restore_files)
+    step("reapply patches", reapply)
+    since = time.time() - 2
+    started = sysctl("start", cfg.gateway_unit, timeout=cfg.start_timeout).returncode == 0
+    healthy, problems = (False, ["start failed"])
+    if started:
+        healthy, problems = wait_health(cfg, old_sha, prev, since=since)
+    if not healthy:
+        ok = False
+    log(f"rollback gateway started={started} healthy={healthy} {'; '.join(problems)}")
+    if ok:
+        notify(cfg, f"Hermes upgrade to {target} rolled back to {old_ver}: {reason}. Log: {cfg.log}")
+    else:
+        notify(cfg, f"Hermes upgrade to {target} FAILED ({reason}) and the rollback to {old_ver} was "
+                    f"incomplete (gateway healthy={healthy}). Check {cfg.log}")
+    return ok
+
+
+# ---------------------------------------------------------------------- upgrade
+
+def snapshot(cfg: Config, old_version: str, old_sha: str, target: str, prev: list[str],
+             edits: str = "") -> dict:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    snap = cfg.backups / f"upgrade-{ts}"
+    snap.mkdir(parents=True, mode=0o700)
+    snap.chmod(0o700)
+    inst = install_dir(cfg)
+    if (cfg.hermes_home / "config.yaml").exists():
+        shutil.copy2(cfg.hermes_home / "config.yaml", snap / "config.yaml")
+    if inst:
+        shutil.copy2(inst / "facts.json", snap / "facts.json")
+    bindir = cfg.checkout / ".hermes" / "bin"
+    if bindir.is_dir():
+        (snap / "bin").mkdir()
+        for f in bindir.iterdir():
+            if f.is_file():
+                shutil.copy2(f, snap / "bin" / f.name)
+    if cfg.patches_enabled:
+        shutil.copy2(cfg.live_patch, snap / "local.patch")
+    # Evidence of the working tree before the revert, so nothing local is ever unrecoverable.
+    if edits.strip():
+        (snap / "local-edits.diff").write_text(edits, encoding="utf-8")
+    for rel in patch_files_rel(cfg):
+        src = cfg.checkout / rel
+        if src.is_file():
+            (snap / "local-files" / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, snap / "local-files" / rel)
+    skills_head, dirty = "", []
+    if (cfg.skills / ".git").exists():
+        skills_head = git(cfg, "rev-parse", "HEAD", cwd=cfg.skills).stdout.strip()
+        dirty = git(cfg, "status", "--porcelain", cwd=cfg.skills).stdout.splitlines()
+    return write_state({
+        "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "old_sha": old_sha, "old_version": old_version, "target": target,
+        "snapshot_dir": str(snap), "install_key": inst.name if inst else "",
+        "skills_head": skills_head, "skills_dirty_before": dirty, "connected_platforms": prev,
+        "phase": "snapshot", "result": None, "exit_code": None, "log": str(cfg.log),
+    }, cfg.state_file)
+
+
+def skills_report(cfg: Config, dirty_before: list[str]) -> tuple[int, int]:
+    """Counts changed/new skill files; restores deleted USER skill files. -> (updated, new).
+    Needs skills/ to be a git repo; otherwise the check is skipped. Lines already dirty before the
+    upgrade are ignored so only this upgrade's effect is counted."""
+    if not (cfg.skills / ".git").exists():
+        log("skills dir is not a git repo: user-skill survival check skipped")
+        return 0, 0
+    por = [l for l in git(cfg, "status", "--porcelain", cwd=cfg.skills).stdout.splitlines()
+           if l not in set(dirty_before)]
+    updated = new = 0
+    deleted: list[str] = []
+    for line in por:
+        code, path = line[:2], line[3:].strip('"')
+        if "D" in code:
+            deleted.append(path)
+        elif code.strip() in ("??", "A"):
+            new += 1
+        else:
+            updated += 1
+    try:
+        lines = (cfg.skills / ".bundled_manifest").read_text().splitlines()
+        names = {l.split(":")[0] for l in lines if l}
+    except OSError:
+        names = set()
+    restore = deleted_user_skill_paths(deleted, names)
+    if restore:
+        git(cfg, "checkout", "--", *restore, cwd=cfg.skills)
+        log(f"WARN: restored {len(restore)} deleted user-skill file(s): {restore[:10]}")
+    return updated, new
+
+
+def post_checks(cfg: Config) -> list[str]:
+    """-> failures. Gateway health is checked separately (wait_health)."""
+    fails = []
+    try:
+        for line in cfg.launcher.read_text().splitlines():
+            if line.startswith("exec") and "/tmp/" in line:
+                fails.append("launcher exec line points into /tmp")
+    except OSError:
+        fails.append("launcher unreadable")
+    if cfg.smoke_command:
+        p = run(["sh", "-c", cfg.smoke_command], cwd=cfg.checkout, timeout=600, to_log=True,
+                env={"HERMES_HOME": str(cfg.hermes_home), "HERMES_AGENT_ROOT": str(cfg.checkout)})
+        if p.returncode != 0:
+            fails.append(f"checks.smoke_command exited {p.returncode}")
+    return fails
+
+
+def upgrade(cfg: Config, args) -> int:
+    lockf = acquire_lock(cfg)
+    try:
+        return _upgrade(cfg, args)
+    finally:
+        lockf.close()  # releases the flock
+
+
+def _upgrade(cfg: Config, args) -> int:
+    if cfg.update_in_progress.exists():
+        raise Refuse(f"{cfg.update_in_progress} exists: a hermes update is running")
+    if not cfg.launcher.exists():
+        raise Refuse(f"launcher not found: {cfg.launcher}")
+
+    r = check(cfg, None)
+    if args.to and args.to != r["target"]:
+        # `hermes update` cannot target a tag; it always takes the newest stable release.
+        raise Refuse(f"--to {args.to}: a real upgrade always goes to the newest stable ({r['target']}); "
+                     f"--to works only with --check/--dry-run")
+    report_check(cfg, r)
+    if r["status"] == "uptodate":
+        return finish(cfg, "uptodate", "up to date")
+    if r["status"] == "conflict" and not args.force:
+        msg = (f"Hermes {r['target']} is available but local patches conflict in "
+               f"{', '.join(r['conflicts'])}; nothing changed. Port the patch "
+               f"(docs/local-patches.md) or use --force.")
+        notify(cfg, msg)
+        raise Refuse(msg)
+
+    patch_set = set(r["files"])
+    if cfg.patches_enabled:
+        patch_set |= set(patch_files(cfg.live_patch.read_text(encoding="utf-8")))
+    changed = porcelain_paths(git(cfg, "status", "--porcelain", "--untracked-files=no").stdout)
+    extra = tracked_changes_ok(changed, patch_set)
+    if extra:
+        raise Refuse(f"checkout has tracked modifications outside the local patches: {extra}")
+    edits = ""
+    if cfg.patches_enabled:
+        live_text = cfg.live_patch.read_text(encoding="utf-8")
+        edits = git(cfg, "diff", "--binary", "HEAD", "--", *patch_files(live_text)).stdout
+        if edits.strip() and normalized_patch(edits) != normalized_patch(live_text):
+            raise Refuse(
+                f"the checkout has edits to patched files that are not in {cfg.live_patch}; the "
+                f"revert would destroy them. Regenerate the patch with "
+                f"`git -C {cfg.checkout} diff HEAD > {cfg.live_patch}` or discard the edits with "
+                f"`git -C {cfg.checkout} checkout HEAD -- <files>`")
+    cfg.hermes_home.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(cfg.hermes_home).free < cfg.min_free_gib * 1024**3:
+        raise Refuse(f"less than {cfg.min_free_gib:g} GiB free under {cfg.hermes_home}")
+
+    was_active = gateway_active(cfg)
+    gs, _ = read_gateway_state(cfg)
+    prev = sorted(baseline_connected(gs, was_active, active_enter_ts(cfg) if was_active else None))
+    log(f"gateway active before upgrade: {was_active}; connected platforms (baseline): {prev}"
+        + ("" if prev else " (empty: gateway not running, state file stale or none connected)"))
+
+    old_sha, old_version, target = head_sha(cfg), describe(cfg), r["target"]
+    state = snapshot(cfg, old_version, old_sha, target, prev, edits)
+    log(f"snapshot {state['snapshot_dir']}; {old_version} -> {target}")
+    cfg.in_progress.touch()
+    made_maint = maintenance_on(cfg)
+    degraded: list[str] = []
+    env = {"HERMES_UPGRADE_UNIT": "1"}
+    install_signal_handlers()
+    new_version = old_version
+    updated = new = 0
+    try:
+        try:
+            write_state({"phase": "stop-gateway"}, cfg.state_file)
+            sysctl("stop", cfg.gateway_unit, timeout=300)
+            if gateway_active(cfg):
+                raise Fail("gateway did not stop")
+
+            write_state({"phase": "revert-patches"}, cfg.state_file)
+            if not revert_patches(cfg):
+                raise Fail("reverting local patches failed")
+
+            write_state({"phase": "hermes-update"}, cfg.state_file)
+            upd = run([str(cfg.launcher), "update", "--yes", "--no-gateway-restart"], env=env,
+                      timeout=1800, to_log=True)
+            if upd.returncode != 0:
+                raise Fail(f"hermes update exited {upd.returncode}")
+            new_version, new_sha = describe(cfg), head_sha(cfg)
+            if new_version != target:
+                log(f"WARN: HEAD is {new_version}, not {target}; continuing with the actual HEAD")
+            write_state({"new_version": new_version, "new_sha": new_sha}, cfg.state_file)
+
+            write_state({"phase": "reapply-patches"}, cfg.state_file)
+            if cfg.patches_enabled:
+                ported = cfg.live_patch.with_name(f"{cfg.patches_live}.{new_version}")
+                if ported.exists():
+                    old_copy = cfg.live_patch.with_name(f"{cfg.patches_live}.{old_version}")
+                    if not old_copy.exists():
+                        shutil.copy2(cfg.live_patch, old_copy)
+                    shutil.copy2(ported, cfg.live_patch)
+                ok, unmerged, note = apply_patch(cfg, cfg.live_patch)
+                why = ""
+                if ok:
+                    verdict, snote = run_smoke(cfg, cfg.checkout)
+                    log(f"import smoke after patch: {verdict} {snote}")
+                    if verdict == "fail":
+                        ok, why = False, "import smoke failed with the patch applied"
+                else:
+                    why = f"patch did not apply: {unmerged or note}"
+                if not ok:
+                    revert_patches(cfg)
+                    if args.force:
+                        degraded.append(f"local patches not applied ({why}); running pure upstream")
+                    else:
+                        raise Fail(why)
+
+            write_state({"phase": "skills"}, cfg.state_file)
+            updated, new = skills_report(cfg, state.get("skills_dirty_before", []))
+
+            if cfg.hook_post_update:
+                write_state({"phase": "post-update-hook"}, cfg.state_file)
+                if hook(cfg, "post_update", cfg.hook_post_update,
+                        {"HERMES_UPGRADE_FROM": old_version, "HERMES_UPGRADE_TO": new_version}) != 0:
+                    raise Fail("hooks.post_update failed")
+
+            write_state({"phase": "start-gateway"}, cfg.state_file)
+            since = time.time() - 2
+            if not gateway_active(cfg):
+                log("starting the gateway")
+                sysctl("start", cfg.gateway_unit, timeout=cfg.start_timeout)
+            healthy, problems = wait_health(cfg, new_sha, prev, since=since)
+            if not healthy:
+                msg = "gateway unhealthy: " + "; ".join(problems)
+                if args.force:
+                    degraded.append(msg)
+                else:
+                    raise Fail(msg)
+
+            write_state({"phase": "post-checks"}, cfg.state_file)
+            for f in post_checks(cfg):
+                if args.force:
+                    degraded.append(f)
+                else:
+                    raise Fail(f)
+        except Fail as exc:
+            rollback(cfg, str(exc), read_state(cfg.state_file))
+            return finish(cfg, "rolled_back", str(exc))
+        except Exception as exc:  # unexpected (incl. Interrupted): still roll back, gateway may be down
+            log(f"unexpected error: {type(exc).__name__}: {exc}")
+            rollback(cfg, f"unexpected error: {exc}", read_state(cfg.state_file))
+            return finish(cfg, "rolled_back", str(exc))
+    finally:
+        cfg.in_progress.unlink(missing_ok=True)
+        maintenance_off(cfg, made_maint)
+        ignore_signals()  # the upgrade is decided; a signal now must not turn it into an error
+
+    if degraded:
+        notify(cfg, f"Hermes {old_version} -> {new_version} DEGRADED: {'; '.join(degraded)}. "
+                    f"Rollback: hermes-upgrade --rollback. Log: {cfg.log}")
+        return finish(cfg, "degraded", "; ".join(degraded))
+    if cfg.hook_post_success:
+        hook(cfg, "post_success", cfg.hook_post_success,
+             {"HERMES_UPGRADE_FROM": old_version, "HERMES_UPGRADE_TO": new_version})
+    notify(cfg, f"Hermes {old_version} -> {new_version} done. Skills: {updated} updated, {new} new, "
+                f"user skills unchanged. Gateway healthy. Rollback: hermes-upgrade --rollback")
+    return finish(cfg, "ok", f"{old_version} -> {new_version}")
+
+
+def finish(cfg: Config, result: str, message: str) -> int:
+    code = exit_code_for(result)
+    if result != "uptodate":  # state keeps the last real upgrade, which --rollback needs
+        write_state({"phase": "done", "result": result, "exit_code": code}, cfg.state_file)
+    write_result(cfg, code, result, message)
+    log(f"result={result} exit={code}: {message}")
+    return code
+
+
+def write_result(cfg: Config, code: int, result: str, message: str) -> None:
+    try:
+        cfg.result_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg.result_file.write_text(json.dumps({
+            "launch": os.environ.get("HERMES_UPGRADE_LAUNCH", ""), "exit_code": code,
+            "result": result, "message": message}) + "\n")
+    except OSError:
+        pass
+
+
+def manual_rollback(cfg: Config) -> int:
+    lockf = acquire_lock(cfg)
+    try:
+        return _manual_rollback(cfg)
+    finally:
+        lockf.close()
+
+
+def _manual_rollback(cfg: Config) -> int:
+    st = read_state(cfg.state_file)
+    if not st.get("old_sha") or not st.get("snapshot_dir"):
+        raise Refuse(f"no upgrade recorded in {cfg.state_file}: nothing to roll back to")
+    cfg.in_progress.touch()
+    made_maint = maintenance_on(cfg)
+    install_signal_handlers()
+    try:
+        ok = rollback(cfg, "manual --rollback", st)
+    finally:
+        cfg.in_progress.unlink(missing_ok=True)
+        maintenance_off(cfg, made_maint)
+    write_state({"phase": "done", "result": "rolled_back", "exit_code": 1}, cfg.state_file)
+    code = 0 if ok else 1  # a manual rollback that worked is success for the caller
+    write_result(cfg, code, "rolled_back", "manual rollback")
+    return code
+
+
+def print_status(cfg: Config) -> int:
+    st, res = read_state(cfg.state_file), read_state(cfg.result_file)
+    if not st and not res:
+        print("no upgrade recorded")
+        return 0
+    for k in ("started", "old_version", "target", "phase", "result", "exit_code", "snapshot_dir"):
+        if k in st:
+            print(f"{k}: {st[k]}")
+    if res:
+        print(f"last run: {res.get('result')} (exit {res.get('exit_code')}): {res.get('message')}")
+    return 0
+
+
+# ---------------------------------------------------------------------- detach
+
+def systemd_escape(text: str) -> str:
+    """`%` starts a specifier and `$` a variable in unit command lines."""
+    return text.replace("%", "%%").replace("$", "$$")
+
+
+def strip_config_args(argv: list[str]) -> list[str]:
+    """The unit gets the config through HERMES_UPGRADE_CONFIG (absolute), not a relative --config."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "--config":
+            skip = True
+        elif not a.startswith("--config="):
+            out.append(a)
+    return out
+
+
+RUNNING_STATES = ("activating", "active", "deactivating", "reloading")
+
+
+def detach(cfg: Config, argv: list[str]) -> int:
+    genv = gateway_env(cfg)
+    unit_home = genv.get("HERMES_HOME")
+    if unit_home and Path(unit_home).resolve() != cfg.hermes_home.resolve():
+        raise Refuse(f"{cfg.gateway_unit} runs with HERMES_HOME={unit_home} but this config uses "
+                     f"{cfg.hermes_home}: wrong profile config (set paths.hermes_home / gateway.unit "
+                     f"or HERMES_UPGRADE_CONFIG)")
+    run_id = f"{int(time.time())}-{os.getpid()}"  # unique per launch: no shared-result race
+    unit = f"hermes-upgrade-{run_id}"
+    cfg.log.parent.mkdir(parents=True, exist_ok=True)
+    pos = cfg.log.stat().st_size if cfg.log.exists() else 0
+    me = [sys.executable, str(Path(__file__).resolve())]
+    envs = {"PATH": genv["PATH"], "HERMES_HOME": str(cfg.hermes_home),
+            "HERMES_AGENT_ROOT": str(cfg.checkout)}
+    stop_post = [*me, "--cleanup"]
+    if cfg.config_path:
+        envs["HERMES_UPGRADE_CONFIG"] = str(cfg.config_path)
+        stop_post += ["--config", str(cfg.config_path)]
+    p = run(["systemd-run", "--user", f"--unit={unit}", "--collect",
+             "--setenv=HERMES_UPGRADE_UNIT=1", f"--setenv=HERMES_UPGRADE_LAUNCH={run_id}",
+             *[f"--setenv={k}={v}" for k, v in envs.items()],
+             "--property=TimeoutStartSec=infinity",
+             "--property=TimeoutStopSec=900",  # a rollback triggered by SIGTERM needs time to finish
+             "--property=ExecStopPost=" + systemd_escape(shlex.join(stop_post)),
+             *me, *strip_config_args(argv)], timeout=60)
+    if p.returncode != 0:
+        print(f"systemd-run failed: {p.stderr.strip()} (use --no-detach to run in the foreground)",
+              file=sys.stderr)
+        return 3
+    print(f"hermes-upgrade running as {unit}; following {cfg.log}", flush=True)
+    idle = 0
+    while idle < 2:
+        pos = _tail(cfg.log, pos)
+        state = sysctl("is-active", unit).stdout.strip()
+        idle = idle + 1 if state not in RUNNING_STATES else 0
+        time.sleep(1)
+    _tail(cfg.log, pos)
+    res = read_state(cfg.result_file)
+    if res.get("launch") == run_id and "exit_code" in res:
+        return int(res["exit_code"])
+    print(f"no result recorded for this run; see {cfg.log}", file=sys.stderr)
+    return 1
+
+
+def _tail(path: Path, pos: int) -> int:
+    try:
+        with path.open("rb") as f:
+            f.seek(pos)
+            data = f.read()
+        if data:
+            try:
+                sys.stdout.write(data.decode("utf-8", "replace"))
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        return pos + len(data)
+    except OSError:
+        return pos
+
+
+# ------------------------------------------------------------------------- main
+
+def steps_text(cfg: Config, r: dict) -> list[str]:
+    return [
+        f"1. lock + preflight (tracked changes only within the patch set, >= {cfg.min_free_gib:g} GiB free)",
+        f"2. snapshot {cfg.backups}/upgrade-<ts>/ (config.yaml, facts.json, launchers, live patch)",
+        f"3. stop {cfg.gateway_unit}" + (f" (+ maintenance flag {cfg.maintenance_flag})" if cfg.maintenance_flag else ""),
+        "4. revert local patches (git checkout HEAD -- <patched files>, remove copied files)",
+        f"5. hermes update --yes --no-gateway-restart (target {r['target']})",
+        f"6. swap in {cfg.patches_live}.{r['target']} if present; git apply --3way; import smoke",
+        "7. skills: count changes, restore deleted user skills",
+        "8. hooks.post_update" + ("" if cfg.hook_post_update else " (not set)"),
+        f"9. start {cfg.gateway_unit}; wait for gateway_state.json healthy",
+        "10. post-checks (launcher, checks.smoke_command); any failure rolls back",
+        "11. hooks.post_success, hooks.notify",
+    ]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="hermes-upgrade", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", action="store_true", help="report only; changes nothing live")
+    ap.add_argument("--dry-run", action="store_true", help="--check plus the planned steps")
+    ap.add_argument("--to", metavar="TAG", help="only with --check/--dry-run; a real upgrade always "
+                    "takes the newest stable release")
+    ap.add_argument("--force", action="store_true", help="degrade instead of rolling back")
+    ap.add_argument("--rollback", action="store_true", help="restore the last snapshot")
+    ap.add_argument("--status", action="store_true", help="print the last state/result")
+    ap.add_argument("--notify", action="store_true",
+                    help="with --check: alert once per new (tag, result)")
+    ap.add_argument("--no-detach", action="store_true", help="run in the foreground (no systemd-run)")
+    ap.add_argument("--config", metavar="FILE", help="config file (default: $HERMES_UPGRADE_CONFIG "
+                    "or ~/.config/hermes-upgrade/config.toml)")
+    ap.add_argument("--version", action="version", version=f"hermes-upgrade {__version__}")
+    ap.add_argument("--cleanup", action="store_true", help=argparse.SUPPRESS)  # ExecStopPost hook
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+
+    if args.rollback and (args.check or args.dry_run or args.to):
+        ap.error("--rollback stands alone")
+    if args.notify and not args.check:
+        ap.error("--notify works only with --check")
+
+    try:
+        cfg = load_config(Path(args.config) if args.config else None)
+    except ConfigError as exc:
+        print(f"hermes-upgrade: config error: {exc}", file=sys.stderr)
+        return 3
+    init_logging(cfg.log)
+
+    if args.status:
+        return print_status(cfg)
+    if args.cleanup:
+        cleanup_after_unit(cfg, os.environ.get("HERMES_UPGRADE_LAUNCH", ""))
+        return 0
+
+    is_check = args.check or args.dry_run
+    if not is_check and not args.no_detach and not os.environ.get("HERMES_UPGRADE_UNIT"):
+        try:
+            return detach(cfg, [a for a in raw if a != "--no-detach"])
+        except Refuse as exc:
+            print(f"hermes-upgrade: refused: {exc}", file=sys.stderr)
+            return 3
+
+    try:
+        if args.rollback:
+            return manual_rollback(cfg)
+        if is_check:
+            try:
+                lockf = acquire_lock(cfg)
+            except Refuse:
+                log("upgrade in progress")
+                return 3
+            try:
+                r = check(cfg, args.to)
+            finally:
+                lockf.close()
+            code = report_check(cfg, r)
+            if args.notify:
+                notify_new(cfg, r, code)
+            if args.dry_run and r["status"] != "uptodate":
+                log("dry-run: an upgrade would do:")
+                for s in steps_text(cfg, r):
+                    log("  " + s)
+                if r["status"] == "conflict" and not args.force:
+                    log("  (blocked: patches conflict; would refuse without --force)")
+            return code
+        return upgrade(cfg, args)
+    except Refuse as exc:
+        log(f"refused: {exc}")
+        if not is_check:  # a check must not clobber a running upgrade's result
+            write_result(cfg, 3, "refused", str(exc))
+        return 3
+    except Exception as exc:
+        log(f"error: {type(exc).__name__}: {exc}")
+        if not is_check:
+            write_result(cfg, 1, "error", str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

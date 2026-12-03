@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for a new Hermes Agent release (do local patches still apply?)
+
+[Service]
+Type=oneshot
+# --notify alerts only when the (release, result) pair differs from the last alert.
+# Exit 10 (update available) and 11 (patches conflict) are results, not unit failures.
+# install.sh --with-timer rewrites this path to the real install location.
+ExecStart=%h/.local/bin/hermes-upgrade --check --notify
+SuccessExitStatus=0 10 11
+TimeoutStartSec=600
+Nice=10
