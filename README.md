@@ -238,6 +238,8 @@ I designed this tool and run it in production on my own server. The code was wri
 tested. This public version generalizes that private tool: everything specific to my server became
 configuration or a hook.
 
+Made by [treebird331](https://github.com/treebird331). To cite it, use GitHub's **Cite this repository** button ([CITATION.cff](CITATION.cff)).
+
 ## License
 
 [MIT](LICENSE). Not affiliated with Nous Research; Hermes Agent is their project.

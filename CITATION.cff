@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "hermes-upgrade: safe, repeatable upgrades for a self-hosted Hermes Agent"
+authors:
+  - alias: treebird331
+version: "0.9.0"
+repository-code: "https://github.com/treebird331/hermes-upgrade"
+license: MIT
+keywords:
+  - self-hosted
+  - hermes-agent
+  - upgrade
+  - rollback
+  - systemd
